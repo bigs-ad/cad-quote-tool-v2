@@ -1,0 +1,37 @@
+{
+  "currency": "CNY",
+  "unitSystem": "mm",
+  "rounding": {
+    "lineAmountDecimals": 2,
+    "totalAmountDecimals": 2
+  },
+  "board": {
+    "wasteRate": 0.05,
+    "areaFormula": "length_mm * width_mm / 1000000 * quantity",
+    "amountFormula": "area_m2 * unitPrice * (1 + wasteRate)"
+  },
+  "edgeBanding": {
+    "lengthFormula": "edge_length_mm / 1000 * quantity",
+    "defaultEdgeMaterialCode": "EDGE-22-WHITE"
+  },
+  "hardware": {
+    "amountFormula": "quantity * unitPrice"
+  },
+  "processing": {
+    "defaultMethod": "per_panel",
+    "perPanelAmount": 3
+  },
+  "installation": {
+    "method": "percentage",
+    "rate": 0.08,
+    "base": "material_and_processing"
+  },
+  "managementFee": {
+    "enabled": false,
+    "rate": 0
+  },
+  "tax": {
+    "enabled": false,
+    "rate": 0
+  }
+}

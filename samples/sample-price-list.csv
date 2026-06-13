@@ -1,0 +1,5 @@
+itemCode,itemName,category,spec,unit,unitPrice,pricingMethod,enabled,note
+BOARD-18-WHITE,18mm 白色颗粒板,board,18mm,m2,120,area,true,E0级
+EDGE-22-WHITE,22mm 白色封边条,edge,22mm,m,3.5,length,true,同色封边
+HINGE-STD,标准阻尼铰链,hardware,普通,pcs,8,quantity,true,基础五金
+DRILL_STD,标准排孔加工,processing,基础,pcs,3,quantity,true,备用加工项
