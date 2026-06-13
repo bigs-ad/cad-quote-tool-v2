@@ -95,4 +95,166 @@ describe("reviewMaterialTakeoffWithDeepSeek", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(result.errors[0]?.code).toBe("AI_API_KEY_MISSING");
   });
+
+  it("兼容 DeepSeek 返回的嵌套 JSON、中文枚举和带单位尺寸", async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: [
+                  "```json",
+                  JSON.stringify({
+                    data: {
+                      suggestions: [
+                        {
+                          id: "MTO-001",
+                          materialHint: "板材/面材",
+                          spec: "18mm",
+                          lengthMm: "800mm",
+                          widthMm: "600mm",
+                          thicknessMm: "18mm",
+                          materialStatus: "未确认",
+                          confidence: "中",
+                          note: "尺寸来自源文本。"
+                        }
+                      ]
+                    }
+                  }),
+                  "```"
+                ].join("\n")
+              }
+            }
+          ]
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        }
+      )
+    );
+
+    const result = await reviewMaterialTakeoffWithDeepSeek({
+      materialTakeoff: [sampleMaterial],
+      env: {
+        DEEPSEEK_API_KEY: "test-key"
+      } as unknown as NodeJS.ProcessEnv,
+      fetchImpl: fetchImpl as unknown as typeof fetch
+    });
+
+    expect(result.errors).toHaveLength(0);
+    expect(result.suggestions).toEqual([
+      expect.objectContaining({
+        id: "MTO-001",
+        lengthMm: 800,
+        widthMm: 600,
+        thicknessMm: 18,
+        materialStatus: "unconfirmed",
+        confidence: "medium"
+      })
+    ]);
+  });
+
+  it("兼容 DeepSeek 直接返回建议数组", async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify([
+                  {
+                    id: "MTO-001",
+                    materialHint: "板材/面材",
+                    materialStatus: "unconfirmed",
+                    confidence: "high"
+                  }
+                ])
+              }
+            }
+          ]
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        }
+      )
+    );
+
+    const result = await reviewMaterialTakeoffWithDeepSeek({
+      materialTakeoff: [sampleMaterial],
+      env: {
+        DEEPSEEK_API_KEY: "test-key"
+      } as unknown as NodeJS.ProcessEnv,
+      fetchImpl: fetchImpl as unknown as typeof fetch
+    });
+
+    expect(result.errors).toHaveLength(0);
+    expect(result.suggestions).toHaveLength(1);
+    expect(result.suggestions[0]?.confidence).toBe("high");
+  });
+
+  it("DeepSeek 返回可解析 JSON 但没有可用建议时降级为警告", async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  message: "没有足够证据补充材料。"
+                })
+              }
+            }
+          ]
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        }
+      )
+    );
+
+    const result = await reviewMaterialTakeoffWithDeepSeek({
+      materialTakeoff: [sampleMaterial],
+      env: {
+        DEEPSEEK_API_KEY: "test-key"
+      } as unknown as NodeJS.ProcessEnv,
+      fetchImpl: fetchImpl as unknown as typeof fetch
+    });
+
+    expect(result.errors).toHaveLength(0);
+    expect(result.warnings.some((issue) => issue.code === "AI_REVIEW_NO_USABLE_SUGGESTIONS")).toBe(true);
+  });
+
+  it("DeepSeek 返回非 JSON 内容时仍返回明确错误", async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: "暂时无法判断。"
+              }
+            }
+          ]
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        }
+      )
+    );
+
+    const result = await reviewMaterialTakeoffWithDeepSeek({
+      materialTakeoff: [sampleMaterial],
+      env: {
+        DEEPSEEK_API_KEY: "test-key"
+      } as unknown as NodeJS.ProcessEnv,
+      fetchImpl: fetchImpl as unknown as typeof fetch
+    });
+
+    expect(result.errors[0]?.code).toBe("AI_REVIEW_INVALID_JSON");
+  });
 });

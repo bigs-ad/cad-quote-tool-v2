@@ -33,21 +33,21 @@ const DEFAULT_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_MODEL = "deepseek-v4-flash";
 const MAX_REVIEW_ITEMS = 200;
 
-const aiSuggestionSchema = z.object({
-  id: z.string().trim().min(1),
-  materialHint: z.string().trim().optional(),
-  spec: z.string().trim().optional(),
-  lengthMm: z.coerce.number().positive().max(10000).optional(),
-  widthMm: z.coerce.number().positive().max(10000).optional(),
-  heightMm: z.coerce.number().positive().max(10000).optional(),
-  thicknessMm: z.coerce.number().positive().max(80).optional(),
-  materialStatus: z.enum(["matched", "unconfirmed", "not_required"]).optional(),
-  confidence: z.enum(["high", "medium", "low"]).optional(),
-  note: z.string().trim().optional()
-});
+const optionalTextSchema = z.preprocess(normalizeOptionalTextValue, z.string().optional());
+const optionalDimensionSchema = (max: number) =>
+  z.preprocess((value) => normalizeOptionalPositiveNumberValue(value, max), z.number().positive().max(max).optional());
 
-const aiResponseSchema = z.object({
-  suggestions: z.array(aiSuggestionSchema)
+const aiSuggestionSchema = z.object({
+  id: z.preprocess(normalizeRequiredTextValue, z.string().trim().min(1)),
+  materialHint: optionalTextSchema,
+  spec: optionalTextSchema,
+  lengthMm: optionalDimensionSchema(10000),
+  widthMm: optionalDimensionSchema(10000),
+  heightMm: optionalDimensionSchema(10000),
+  thicknessMm: optionalDimensionSchema(80),
+  materialStatus: z.preprocess(normalizeMaterialStatusValue, z.enum(["matched", "unconfirmed", "not_required"]).optional()),
+  confidence: z.preprocess(normalizeConfidenceValue, z.enum(["high", "medium", "low"]).optional()),
+  note: optionalTextSchema
 });
 
 type DeepSeekChatResponse = {
@@ -142,9 +142,10 @@ export async function reviewMaterialTakeoffWithDeepSeek(input: AiMaterialReviewI
       };
     }
 
-    const parsedJson = parseJsonContent(content);
-    const parsed = aiResponseSchema.safeParse(parsedJson);
-    if (!parsed.success) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = parseJsonContent(content);
+    } catch {
       return {
         suggestions: [],
         warnings,
@@ -153,10 +154,47 @@ export async function reviewMaterialTakeoffWithDeepSeek(input: AiMaterialReviewI
       };
     }
 
+    const candidateSuggestions = extractSuggestionCandidates(parsedJson);
+    if (!candidateSuggestions || candidateSuggestions.length === 0) {
+      return {
+        suggestions: [],
+        warnings: [
+          ...warnings,
+          warningIssue(
+            "AI_REVIEW_NO_USABLE_SUGGESTIONS",
+            "DeepSeek 返回了 JSON，但没有找到可合并的材料建议；材料清单保持原样。",
+            "ai"
+          )
+        ],
+        errors: [],
+        model
+      };
+    }
+
+    const parsedSuggestions = parseSuggestionCandidates(candidateSuggestions, warnings);
     const itemIds = new Set(reviewItems.map((item) => item.id));
-    const suggestions = parsed.data.suggestions
+    const suggestions = parsedSuggestions
       .filter((suggestion) => itemIds.has(suggestion.id))
       .map((suggestion) => normalizeSuggestion(suggestion));
+    const unmatchedCount = parsedSuggestions.length - suggestions.length;
+
+    if (parsedSuggestions.length === 0) {
+      warnings.push(
+        warningIssue(
+          "AI_REVIEW_NO_USABLE_SUGGESTIONS",
+          "DeepSeek 返回的材料建议字段不完整，无法合并到当前材料清单；材料清单保持原样。",
+          "ai"
+        )
+      );
+    } else if (unmatchedCount > 0) {
+      warnings.push(
+        warningIssue(
+          "AI_REVIEW_UNMATCHED_SUGGESTIONS",
+          `DeepSeek 返回的 ${unmatchedCount} 条材料建议没有匹配当前材料 ID，已忽略。`,
+          "ai"
+        )
+      );
+    }
 
     return {
       suggestions,
@@ -183,7 +221,10 @@ function buildSystemPrompt(): string {
     "只有来源文本中明确出现长、宽、高、深、厚、L、W、H、D、T 或 800x600x18 这类尺寸表达时，才允许输出尺寸字段。",
     "没有明确材料或规格证据时，materialStatus 保持 unconfirmed，并在 note 中说明需要人工确认。",
     "只有输入中已有明确 materialCode 或来源文本能直接证明材料匹配时，才允许 materialStatus 为 matched。",
-    "返回严格 JSON：{\"suggestions\":[{\"id\":\"...\",\"materialHint\":\"...\",\"spec\":\"18mm\",\"lengthMm\":800,\"widthMm\":600,\"heightMm\":2400,\"thicknessMm\":18,\"materialStatus\":\"unconfirmed\",\"confidence\":\"medium\",\"note\":\"...\"}]}。"
+    "只返回 JSON 对象，不要 Markdown 代码块，不要解释性文字。",
+    "顶层必须是 suggestions 数组；suggestions[].id 必须来自输入 items[].id。",
+    "materialStatus 只能是 matched、unconfirmed、not_required；confidence 只能是 high、medium、low。",
+    "返回格式：{\"suggestions\":[{\"id\":\"...\",\"materialHint\":\"...\",\"spec\":\"18mm\",\"lengthMm\":800,\"widthMm\":600,\"heightMm\":2400,\"thicknessMm\":18,\"materialStatus\":\"unconfirmed\",\"confidence\":\"medium\",\"note\":\"...\"}]}。"
   ].join("\n");
 }
 
@@ -212,6 +253,32 @@ function compactMaterialItem(item: MaterialTakeoffItem) {
   };
 }
 
+function parseSuggestionCandidates(candidates: unknown[], warnings: AppIssue[]): Array<z.infer<typeof aiSuggestionSchema>> {
+  const suggestions: Array<z.infer<typeof aiSuggestionSchema>> = [];
+  let rejectedCount = 0;
+
+  for (const candidate of candidates) {
+    const parsed = aiSuggestionSchema.safeParse(candidate);
+    if (parsed.success) {
+      suggestions.push(parsed.data);
+    } else {
+      rejectedCount += 1;
+    }
+  }
+
+  if (rejectedCount > 0) {
+    warnings.push(
+      warningIssue(
+        "AI_REVIEW_DROPPED_INVALID_SUGGESTIONS",
+        `DeepSeek 返回的 ${rejectedCount} 条材料建议字段不完整或格式不支持，已忽略。`,
+        "ai"
+      )
+    );
+  }
+
+  return suggestions;
+}
+
 function normalizeSuggestion(suggestion: z.infer<typeof aiSuggestionSchema>): AiMaterialSuggestion {
   return {
     id: suggestion.id,
@@ -228,16 +295,226 @@ function normalizeSuggestion(suggestion: z.infer<typeof aiSuggestionSchema>): Ai
 }
 
 function parseJsonContent(content: string): unknown {
+  const trimmed = stripMarkdownFence(content.trim());
   try {
-    return JSON.parse(content);
+    return JSON.parse(trimmed);
   } catch {
-    const start = content.indexOf("{");
-    const end = content.lastIndexOf("}");
-    if (start >= 0 && end > start) {
-      return JSON.parse(content.slice(start, end + 1));
+    const jsonSlice = extractJsonSlice(trimmed);
+    if (jsonSlice) {
+      return JSON.parse(jsonSlice);
     }
     throw new Error("AI response is not JSON");
   }
+}
+
+function extractSuggestionCandidates(value: unknown): unknown[] | undefined {
+  return findSuggestionArray(value, 0);
+}
+
+function findSuggestionArray(value: unknown, depth: number): unknown[] | undefined {
+  if (depth > 4) return undefined;
+  if (Array.isArray(value)) return value;
+  if (!isRecord(value)) return undefined;
+
+  const directKeys = ["suggestions", "materials", "materialSuggestions", "material_takeoff", "items"];
+  for (const key of directKeys) {
+    const directValue = value[key];
+    if (Array.isArray(directValue)) return directValue;
+  }
+
+  if ("id" in value) return [value];
+
+  const nestedKeys = ["data", "result", "results", "response", "output"];
+  for (const key of nestedKeys) {
+    const nested = findSuggestionArray(value[key], depth + 1);
+    if (nested) return nested;
+  }
+
+  return undefined;
+}
+
+function stripMarkdownFence(content: string): string {
+  const fence = content.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fence ? fence[1].trim() : content;
+}
+
+function extractJsonSlice(content: string): string | undefined {
+  for (let index = 0; index < content.length; index += 1) {
+    const char = content[index];
+    if (char !== "{" && char !== "[") continue;
+
+    const slice = readBalancedJsonSlice(content, index);
+    if (!slice) continue;
+
+    try {
+      JSON.parse(slice);
+      return slice;
+    } catch {
+      continue;
+    }
+  }
+
+  return undefined;
+}
+
+function readBalancedJsonSlice(content: string, start: number): string | undefined {
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+
+  for (let index = start; index < content.length; index += 1) {
+    const char = content[index];
+
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === "\\") {
+        escaped = true;
+      } else if (char === "\"") {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (char === "\"") {
+      inString = true;
+      continue;
+    }
+
+    if (char === "{") {
+      stack.push("}");
+      continue;
+    }
+
+    if (char === "[") {
+      stack.push("]");
+      continue;
+    }
+
+    if (char === "}" || char === "]") {
+      const expected = stack.pop();
+      if (expected !== char) return undefined;
+      if (stack.length === 0) return content.slice(start, index + 1);
+    }
+  }
+
+  return undefined;
+}
+
+function normalizeRequiredTextValue(value: unknown): unknown {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "string") return value.trim();
+  return value;
+}
+
+function normalizeOptionalTextValue(value: unknown): unknown {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value !== "string") return undefined;
+
+  const trimmed = value.trim();
+  if (!trimmed || ["null", "undefined", "无", "未知", "不详", "不确定"].includes(trimmed.toLowerCase())) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function normalizeOptionalPositiveNumberValue(value: unknown, max: number): unknown {
+  const numericValue = parseOptionalNumber(value);
+  if (numericValue === undefined || numericValue <= 0 || numericValue > max) return undefined;
+  return numericValue;
+}
+
+function parseOptionalNumber(value: unknown): number | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value !== "string") return undefined;
+
+  const trimmed = value.trim().replace(/,/g, "");
+  if (!trimmed) return undefined;
+
+  const exact = Number(trimmed);
+  if (Number.isFinite(exact)) return exact;
+
+  const matched = trimmed.match(/-?\d+(?:\.\d+)?/);
+  if (!matched) return undefined;
+
+  const numericValue = Number(matched[0]);
+  return Number.isFinite(numericValue) ? numericValue : undefined;
+}
+
+function normalizeMaterialStatusValue(value: unknown): unknown {
+  const normalized = normalizeEnumToken(value);
+  if (!normalized) return undefined;
+
+  const statusMap: Record<string, MaterialStatus> = {
+    matched: "matched",
+    match: "matched",
+    confirmed: "matched",
+    yes: "matched",
+    true: "matched",
+    "已匹配": "matched",
+    "匹配": "matched",
+    "确认": "matched",
+    unconfirmed: "unconfirmed",
+    uncertain: "unconfirmed",
+    unknown: "unconfirmed",
+    pending: "unconfirmed",
+    "未确认": "unconfirmed",
+    "待确认": "unconfirmed",
+    "不确定": "unconfirmed",
+    "未知": "unconfirmed",
+    not_required: "not_required",
+    none: "not_required",
+    no: "not_required",
+    false: "not_required",
+    "无需": "not_required",
+    "不需要": "not_required",
+    "不适用": "not_required"
+  };
+
+  return statusMap[normalized] ?? undefined;
+}
+
+function normalizeConfidenceValue(value: unknown): unknown {
+  const normalized = normalizeEnumToken(value);
+  if (!normalized) return undefined;
+
+  const confidenceMap: Record<string, MaterialTakeoffItem["confidence"]> = {
+    high: "high",
+    sure: "high",
+    confident: "high",
+    "高": "high",
+    "较高": "high",
+    "确定": "high",
+    medium: "medium",
+    mid: "medium",
+    moderate: "medium",
+    "中": "medium",
+    "中等": "medium",
+    "一般": "medium",
+    low: "low",
+    weak: "low",
+    unsure: "low",
+    "低": "low",
+    "较低": "low",
+    "不确定": "low"
+  };
+
+  return confidenceMap[normalized] ?? undefined;
+}
+
+function normalizeEnumToken(value: unknown): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "boolean") return String(value);
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function emptyToUndefined(value: string | undefined): string | undefined {
